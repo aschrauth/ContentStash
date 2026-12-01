@@ -34,7 +34,7 @@ async def semantic_search(
     Perform semantic search on saved items using vector embeddings.
     
     This endpoint:
-    - Embeds the query using Gemini models/gemini-embedding-001
+    - Embeds the query using GEMINI_MODEL_EMBEDDING
     - Searches for similar chunks using MongoDB Atlas Vector Search
     - Returns top K most relevant chunks with scores
     - Filters results by user ownership for security

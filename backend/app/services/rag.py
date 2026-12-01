@@ -11,6 +11,7 @@ from app.services.gemini import (
     gemini_service,
     GeminiServiceError,
 )
+from app.services.embedding import embed_query
 
 logger = logging.getLogger(__name__)
 
@@ -19,7 +20,7 @@ async def vector_search(query: str, owner_id: str, k: int = 8, max_chunks_per_it
     Perform semantic search using MongoDB Atlas Vector Search with diversity.
     
     This function:
-    1. Embeds the query using Gemini models/gemini-embedding-001
+    1. Embeds the query using GEMINI_MODEL_EMBEDDING (with a query prefix)
     2. Executes MongoDB Atlas $vectorSearch aggregation on item_chunks
     3. Filters by owner_id for security
     4. Applies diversity filtering to ensure multiple unique articles
@@ -46,7 +47,7 @@ async def vector_search(query: str, owner_id: str, k: int = 8, max_chunks_per_it
         
         # Step 1: Embed the query
         try:
-            query_embedding = gemini_service.embed_content(query)
+            query_embedding = embed_query(query)
             if not query_embedding:
                 logger.error("Failed to generate query embedding - empty result")
                 return []
@@ -371,7 +372,7 @@ async def generate_answer(query: str, chunks: List[Dict]) -> Dict[str, any]:
         prompt = _build_citation_prompt(query, evidence, source_mapping)
         
         # Use the higher-reasoning model for citation-grounded answers.
-        response_text = gemini_service.generate_content(
+        response_text = gemini_service.generate_content_with_fallback(
             prompt=prompt,
             model=GEMINI_MODEL_TEXT_REASONING
         )

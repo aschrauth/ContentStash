@@ -16,7 +16,7 @@ from app.services.gemini import gemini_service
 async def test_embedding_generation():
     """Test that embedding generation works with the new model"""
     
-    print("Testing Gemini embedding generation with models/gemini-embedding-001...")
+    print("Testing Gemini embedding generation with gemini-embedding-2...")
     print("-" * 60)
     
     # Check if service is available
@@ -41,7 +41,7 @@ async def test_embedding_generation():
         print(f"  - Dimension: {len(embedding)}")
         print(f"  - First 5 values: {embedding[:5]}")
         
-        # Verify dimension is 3072 (expected for models/gemini-embedding-001)
+        # Verify dimension is 3072 (expected for gemini-embedding-2)
         if len(embedding) != 3072:
             print(f"⚠️  Warning: Expected 3072 dimensions, got {len(embedding)}")
         else:

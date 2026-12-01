@@ -15,9 +15,15 @@ from ..config import settings
 
 logger = logging.getLogger(__name__)
 
-GEMINI_MODEL_TEXT_FAST = "gemini-2.5-flash-lite"
-GEMINI_MODEL_TEXT_REASONING = "gemini-2.5-flash"
-GEMINI_MODEL_EMBEDDING = "models/gemini-embedding-001"
+# Model choices (reviewed 2026-12-01). All are stable and on the free tier.
+# gemini-2.5-flash was shut down 2026-12-01; gemini-embedding-001 is deprecated.
+GEMINI_MODEL_TEXT_FAST = "gemini-3.5-flash-lite"
+GEMINI_MODEL_TEXT_REASONING = "gemini-3.8-flash"
+# Used when the reasoning model is overloaded (503) or rate limited.
+GEMINI_MODEL_TEXT_REASONING_FALLBACK = GEMINI_MODEL_TEXT_FAST
+# 3072 dimensions by default. Must match numDimensions in the Atlas
+# vector_index. Changing the model requires re-embedding (reembed_chunks.py).
+GEMINI_MODEL_EMBEDDING = "gemini-embedding-2"
 
 
 class GeminiServiceError(Exception):
@@ -159,7 +165,7 @@ class GeminiService:
         
         Args:
             prompt: The input prompt for text generation
-            model: The Gemini model to use (default: gemini-2.5-flash-lite)
+            model: The Gemini model to use (default: GEMINI_MODEL_TEXT_FAST)
         
         Returns:
             Generated text content as a string
@@ -188,6 +194,27 @@ class GeminiService:
             # Let the retry decorator handle this
             raise
     
+    def generate_content_with_fallback(
+        self,
+        prompt: str,
+        model: str = GEMINI_MODEL_TEXT_REASONING,
+        fallback_model: str = GEMINI_MODEL_TEXT_REASONING_FALLBACK,
+    ) -> str:
+        """
+        Generate content with `model`, retrying once with `fallback_model` if
+        the first model fails (e.g. free-tier 503 overload or a per-model
+        rate limit).
+        """
+        try:
+            return self.generate_content(prompt=prompt, model=model)
+        except GeminiAPIKeyNotConfiguredError:
+            raise
+        except GeminiServiceError as e:
+            if not fallback_model or fallback_model == model:
+                raise
+            logger.warning(f"{model} failed ({str(e)[:120]}); falling back to {fallback_model}")
+            return self.generate_content(prompt=prompt, model=fallback_model)
+
     @retry_with_exponential_backoff(max_retries=1, base_delay=5.0)
     def embed_content(
         self,
@@ -199,7 +226,7 @@ class GeminiService:
         
         Args:
             text: The text to embed
-            model: The embedding model to use (default: models/gemini-embedding-001)
+            model: The embedding model to use (default: GEMINI_MODEL_EMBEDDING)
         
         Returns:
             List of floats representing the embedding vector
@@ -243,7 +270,7 @@ class GeminiService:
         
         Args:
             texts: List of texts to embed
-            model: The embedding model to use (default: models/gemini-embedding-001)
+            model: The embedding model to use (default: GEMINI_MODEL_EMBEDDING)
         
         Returns:
             List of embedding vectors, one for each input text

@@ -90,10 +90,10 @@ Paste the following JSON configuration:
 
 - **Field**: `embedding`
 - **Type**: `vector`
-- **Dimensions**: `3072` (matches Gemini models/gemini-embedding-001 output)
+- **Dimensions**: `3072` (matches Gemini gemini-embedding-2 output)
 - **Similarity**: `cosine` (recommended for text embeddings)
 
-**Important**: The embedding model `models/gemini-embedding-001` is the current production model because it's compatible with the Gemini v1beta API. It produces 3072-dimensional embeddings. Older references to `text-embedding-004` are historical only and will fail on the current integration.
+**Important**: The embedding model is `gemini-embedding-2` (set in `GEMINI_MODEL_EMBEDDING` in `backend/app/services/gemini.py`). It produces 3072-dimensional, normalized embeddings. Every stored chunk records its `embedding_model`; after changing the model, run `python reembed_chunks.py` to re-embed stale items. Vectors from different models must never be mixed in one index.
 
 ### Filter Field Configuration
 
@@ -147,14 +147,14 @@ Test by:
 1. No chunks exist for the user (check `owner_id` filter)
 2. Query embedding failed (check Gemini API key)
 3. Index not fully built yet (check status in Atlas UI)
-4. Embedding model incompatibility (ensure using `models/gemini-embedding-001`)
+4. Embedding model incompatibility (ensure using `gemini-embedding-2`)
 
 **Debug steps**:
 1. Check backend logs for error messages
 2. Verify Gemini API key is configured
 3. Confirm chunks exist: `db.item_chunks.countDocuments({owner_id: "your_user_id"})`
 4. Verify index is "Active" in Atlas UI
-5. Check that `backend/app/services/gemini.py` uses `models/gemini-embedding-001`; any `text-embedding-004` reference is stale documentation or an old branch
+5. Check that `backend/app/services/gemini.py` uses `gemini-embedding-2`; any `text-embedding-004` reference is stale documentation or an old branch
 
 ### Embedding Model Errors
 
@@ -162,7 +162,7 @@ Test by:
 
 **Cause**: Using incompatible embedding model with v1beta API
 
-**Solution**: The code has been updated to use `models/gemini-embedding-001` which is compatible with v1beta API. If you see this error, verify that `backend/app/services/gemini.py` has the correct model specified in the `embed_content()` and `embed_batch()` methods.
+**Solution**: The code has been updated to use `gemini-embedding-2` which is compatible with v1beta API. If you see this error, verify that `backend/app/services/gemini.py` has the correct model specified in the `embed_content()` and `embed_batch()` methods.
 
 **Available Models**: To see all available models in your Gemini API version, run:
 ```bash

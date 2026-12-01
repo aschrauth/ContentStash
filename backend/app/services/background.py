@@ -18,7 +18,7 @@ from app.services.extraction import (
 from app.services.exceptions import ExtractionBlockError
 from app.services.url_resolver import looks_like_intermediary_title, resolve_intermediary_url
 from app.services.ai import generate_tags_and_topic
-from app.services.chunking import chunk_text
+from app.services.embedding import chunk_and_embed_item, resolve_embedding_title
 from app.services.gemini import (
     GEMINI_MODEL_TEXT_FAST,
     gemini_service,
@@ -698,75 +698,28 @@ async def process_item_background(item_id: str, user_id: str, skip_extraction: b
         if archived_text and gemini_service.is_available():
             try:
                 logger.info(f"Starting chunking and embedding for item {item_id}")
-                
-                # Chunk the archived text
-                chunks = chunk_text(archived_text, chunk_size=500, overlap=75)
-                
-                if chunks:
-                    # Embed all chunks in batch for efficiency
-                    try:
-                        embeddings = gemini_service.embed_batch(chunks)
-                        
-                        if len(embeddings) != len(chunks):
-                            logger.error(
-                                f"Embedding count mismatch: {len(embeddings)} embeddings "
-                                f"for {len(chunks)} chunks. Skipping chunk storage."
-                            )
-                        else:
-                            # Store chunks with embeddings in item_chunks collection
-                            chunks_collection = get_item_chunks_collection()
-                            
-                            # Prepare chunk documents
-                            chunk_docs = []
-                            for idx, (chunk_content, embedding) in enumerate(zip(chunks, embeddings)):
-                                chunk_doc = {
-                                    "item_id": item_id,
-                                    "owner_id": user_id,
-                                    "chunk_index": idx,
-                                    "text": chunk_content,
-                                    "embedding": embedding,
-                                    "created_at": datetime.utcnow()
-                                }
-                                chunk_docs.append(chunk_doc)
-                            
-                            # Delete any existing chunks for this item (in case of reprocessing)
-                            await chunks_collection.delete_many({"item_id": item_id})
-                            
-                            # Insert new chunks
-                            if chunk_docs:
-                                result = await chunks_collection.insert_many(chunk_docs)
-                                logger.info(
-                                    f"Successfully stored {len(result.inserted_ids)} chunks "
-                                    f"with embeddings for item {item_id}"
-                                )
-                    except GeminiServiceError as e:
-                        # Handle rate limits and other Gemini errors gracefully
-                        error_msg = str(e).lower()
-                        if "quota" in error_msg or "rate limit" in error_msg or "429" in error_msg:
-                            logger.warning(
-                                f"Gemini API rate limit/quota exceeded for item {item_id}. "
-                                f"Chunks created but not embedded. Item will be processed without vector search capability. "
-                                f"Error: {str(e)}"
-                            )
-                        else:
-                            logger.error(
-                                f"Gemini service error during embedding for item {item_id}: {str(e)}. "
-                                f"Chunks created but not embedded."
-                            )
-                        # Continue processing - the item will still be saved with metadata and categorization
-                        
-            except GeminiServiceError as e:
-                logger.error(
-                    f"Gemini service error during chunking for item {item_id}: {str(e)}. "
-                    f"Skipping chunking/embedding."
+                embed_title = resolve_embedding_title(
+                    metadata.get("title") or item_doc.get("title"), url
                 )
-                # Don't fail the entire processing - just log the error
+                await chunk_and_embed_item(
+                    get_item_chunks_collection(),
+                    item_id=item_id,
+                    owner_id=user_id,
+                    text=archived_text,
+                    title=embed_title,
+                )
+            except GeminiServiceError as e:
+                # Don't fail the entire processing. The item is still saved with
+                # metadata and categorization, just without vector search.
+                logger.warning(
+                    f"Gemini error during embedding for item {item_id}; "
+                    f"item will not be searchable in chat. Error: {str(e)}"
+                )
             except Exception as e:
                 logger.error(
                     f"Unexpected error during chunking/embedding for item {item_id}: {str(e)}",
                     exc_info=True
                 )
-                # Don't fail the entire processing - just log the error
         elif archived_text and not gemini_service.is_available():
             logger.info(
                 f"Gemini service not available, skipping chunking/embedding for item {item_id}. "

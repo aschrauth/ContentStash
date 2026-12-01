@@ -41,8 +41,10 @@ from bson import ObjectId
 # Add parent directory to path for imports
 sys.path.insert(0, '.')
 
-from app.database import get_database, get_item_chunks_collection
+import app.database as database
+from app.database import get_item_chunks_collection
 from app.services.chunking import chunk_text
+from app.services.embedding import CHUNK_OVERLAP, CHUNK_SIZE, chunk_and_embed_item, resolve_embedding_title
 from app.services.gemini import gemini_service, GeminiServiceError, GeminiRateLimitError
 from app.services.background import generate_auto_categorization
 from app.config import settings
@@ -150,65 +152,32 @@ async def process_single_item(
     try:
         logger.info(f"Processing item {item_id} ({len(archived_text)} chars)")
         
-        # Step 1: Chunk the text
-        logger.info(f"  Chunking text...")
-        chunks = chunk_text(archived_text, chunk_size=500, overlap=75)
-        logger.info(f"  Created {len(chunks)} chunks")
-        
-        if not chunks:
-            logger.warning(f"  No chunks created for item {item_id}")
-            return False
-        
-        # Step 2: Generate embeddings
+        # Steps 1-3: Chunk, embed, and store (shared with background processing)
         if not gemini_service.is_available():
             logger.error("  Gemini service not available, cannot generate embeddings")
             return False
-        
-        logger.info(f"  Generating embeddings for {len(chunks)} chunks...")
-        try:
-            embeddings = gemini_service.embed_batch(chunks)
-        except GeminiRateLimitError as e:
-            logger.error(f"  Rate limit exceeded: {str(e)}")
-            logger.info("  Waiting 60 seconds before retrying...")
-            await asyncio.sleep(60)
-            # Retry once
-            embeddings = gemini_service.embed_batch(chunks)
-        
-        if len(embeddings) != len(chunks):
-            logger.error(
-                f"  Embedding count mismatch: {len(embeddings)} embeddings "
-                f"for {len(chunks)} chunks"
-            )
-            return False
-        
-        logger.info(f"  Successfully generated {len(embeddings)} embeddings")
-        
-        # Step 3: Store chunks (if not dry run)
-        if not dry_run:
-            chunks_collection = get_item_chunks_collection()
-            
-            # Prepare chunk documents
-            chunk_docs = []
-            for idx, (chunk_text, embedding) in enumerate(zip(chunks, embeddings)):
-                chunk_doc = {
-                    "item_id": item_id,
-                    "owner_id": owner_id,
-                    "chunk_index": idx,
-                    "text": chunk_text,
-                    "embedding": embedding,
-                    "created_at": datetime.utcnow()
-                }
-                chunk_docs.append(chunk_doc)
-            
-            # Delete any existing chunks for this item (safety check)
-            await chunks_collection.delete_many({"item_id": item_id})
-            
-            # Insert new chunks
-            result = await chunks_collection.insert_many(chunk_docs)
-            logger.info(f"  Stored {len(result.inserted_ids)} chunks in database")
+
+        title = resolve_embedding_title(item.get("title"), item.get("url"))
+        if dry_run:
+            chunks = chunk_text(archived_text, chunk_size=CHUNK_SIZE, overlap=CHUNK_OVERLAP)
+            logger.info(f"  [DRY RUN] Would embed and store {len(chunks)} chunks")
         else:
-            logger.info(f"  [DRY RUN] Would store {len(chunks)} chunks")
-        
+            try:
+                stored = await chunk_and_embed_item(
+                    get_item_chunks_collection(), item_id, owner_id, archived_text, title
+                )
+            except GeminiRateLimitError as e:
+                logger.error(f"  Rate limit exceeded: {str(e)}")
+                logger.info("  Waiting 60 seconds before retrying...")
+                await asyncio.sleep(60)
+                stored = await chunk_and_embed_item(
+                    get_item_chunks_collection(), item_id, owner_id, archived_text, title
+                )
+            if not stored:
+                logger.warning(f"  No chunks created for item {item_id}")
+                return False
+            logger.info(f"  Stored {stored} chunks in database")
+
         # Step 4: Generate auto-categorization (if not skipped)
         auto_categorization = None
         if not skip_categorization:
@@ -289,6 +258,7 @@ async def migrate_items(
     # Connect to MongoDB
     logger.info("Connecting to MongoDB...")
     mongodb_client = AsyncIOMotorClient(settings.mongodb_uri)
+    database.mongodb_client = mongodb_client  # so app helpers use this connection
     
     try:
         # Test connection

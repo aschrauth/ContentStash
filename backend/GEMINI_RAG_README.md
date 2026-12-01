@@ -39,7 +39,7 @@ The Gemini RAG (Retrieval-Augmented Generation) system is an intelligent content
 │              Background Processing Pipeline                  │
 │  1. Extract content → archived_text                          │
 │  2. Chunk text (500 tokens, 75 overlap)                      │
-│  3. Generate embeddings (models/gemini-embedding-001)                 │
+│  3. Generate embeddings (gemini-embedding-2)                 │
 │  4. Store chunks in item_chunks collection                   │
 │  5. Generate auto-categorization (Flash-Lite)                │
 └────────────────────────┬────────────────────────────────────┘
@@ -48,7 +48,7 @@ The Gemini RAG (Retrieval-Augmented Generation) system is an intelligent content
 ┌─────────────────────────────────────────────────────────────┐
 │                  MongoDB Collections                         │
 │  • saved_items: Original content + metadata                  │
-│  • item_chunks: Text chunks + 768-dim embeddings             │
+│  • item_chunks: Text chunks + 3072-dim embeddings             │
 └────────────────────────┬────────────────────────────────────┘
                          │
                          ▼
@@ -59,7 +59,7 @@ The Gemini RAG (Retrieval-Augmented Generation) system is an intelligent content
                          ▼
 ┌─────────────────────────────────────────────────────────────┐
 │                    RAG Query Pipeline                        │
-│  1. Embed query (models/gemini-embedding-001)                         │
+│  1. Embed query (gemini-embedding-2)                         │
 │  2. Vector search in item_chunks (MongoDB Atlas)             │
 │  3. Retrieve top K relevant chunks                           │
 │  4. Generate answer with citations (Flash-Lite)              │
@@ -134,7 +134,7 @@ In MongoDB Atlas UI → Search tab → Create Search Index:
     {
       "type": "vector",
       "path": "embedding",
-      "numDimensions": 768,
+      "numDimensions": 3072,
       "similarity": "cosine"
     },
     {
@@ -172,7 +172,7 @@ When a user saves content, the system automatically:
 
 1. **Extracts Content**: Fetches and extracts text from the URL
 2. **Chunks Text**: Splits into ~500 token chunks with 75 token overlap
-3. **Generates Embeddings**: Creates 3072-dimensional vectors using `models/gemini-embedding-001`
+3. **Generates Embeddings**: Creates 3072-dimensional vectors using `gemini-embedding-2`
 4. **Stores Chunks**: Saves to `item_chunks` collection with embeddings
 
 **When It Happens:**
@@ -185,7 +185,10 @@ When a user saves content, the system automatically:
 
 - **Chunk Size**: 500 tokens (approximate, using whitespace tokenization)
 - **Overlap**: 75 tokens between consecutive chunks
-- **Embedding Model**: `models/gemini-embedding-001` (3072 dimensions)
+- **Embedding Model**: `gemini-embedding-2` (3072 dimensions)
+- **Embedding input format** (`app/services/embedding.py`): `gemini-embedding-2` has no `task_type`, so the task goes in a text prefix. Chunks are embedded as `title: {title} | text: {chunk}` (`title: none` when unknown) and queries as `task: search result | query: {query}`. The stored chunk text has no prefix.
+- **Batching**: at most 100 texts per embed request. The free tier allows 100 texts and 30,000 tokens per minute (each text in a batch counts as one request), so long items are split into batches of about 24k estimated tokens with a 61-second pause between batches.
+- **Re-embedding**: `python reembed_chunks.py` re-embeds items whose chunks are missing or came from an older model. It is safe to stop and rerun.
 - **Storage**: MongoDB `item_chunks` collection
 
 **Code Reference:**
@@ -198,7 +201,7 @@ When a user saves content, the system automatically:
 
 **How It Works:**
 
-The system uses Gemini 2.5 Flash-Lite to automatically generate:
+The system uses Gemini 3.5 Flash-Lite to automatically generate:
 
 - **Suggested Tags**: 3-5 relevant tags for the content
 - **Topic**: Main topic or category
@@ -231,7 +234,7 @@ The system uses Gemini 2.5 Flash-Lite to automatically generate:
 Semantic search finds content by meaning, not just keywords:
 
 1. User enters search query
-2. Query is embedded using `models/gemini-embedding-001`
+2. Query is embedded using `gemini-embedding-2`
 3. MongoDB Atlas Vector Search finds similar chunks
 4. Results ranked by cosine similarity score
 
@@ -261,7 +264,7 @@ Ask questions and get AI-generated answers with proper citations:
 
 1. **Retrieval**: Vector search finds relevant chunks (K=8)
 2. **Context Building**: Chunks formatted as evidence
-3. **Generation**: Gemini 2.5 Flash-Lite generates answer
+3. **Generation**: Gemini 3.8 Flash generates the answer (falls back to 3.5 Flash-Lite if overloaded)
 4. **Citation Extraction**: Identifies which chunks were used
 5. **Response**: Answer with quoted excerpts and source links
 
@@ -299,7 +302,7 @@ Ask questions and get AI-generated answers with proper citations:
 
 - **Index Type**: MongoDB Atlas Vector Search
 - **Similarity Metric**: Cosine similarity
-- **Dimensions**: 768 (matches models/gemini-embedding-001)
+- **Dimensions**: 3072 (matches gemini-embedding-2)
 - **Candidates**: K * 10 (for good recall/performance balance)
 - **Security**: Filtered by `owner_id`
 
@@ -514,12 +517,12 @@ The system is designed to minimize API costs while maintaining quality.
 
 ### Model Choices
 
-**Embedding Model: `models/gemini-embedding-001`**
+**Embedding Model: `gemini-embedding-2`**
 - Cost: Free tier available, then $0.00001 per 1K tokens
 - Dimensions: 3072 (good balance of quality and size)
 - Speed: Fast batch processing
 
-**Generation Model: `gemini-2.5-flash`**
+**Generation Model: `gemini-3.8-flash`**
 - Cost: Significantly cheaper than full Gemini models
 - Quality: Excellent for RAG tasks
 - Speed: Very fast response times
@@ -705,7 +708,7 @@ The system is designed to minimize API costs while maintaining quality.
 1. Use more specific queries (3+ words)
 2. Increase K parameter for more results
 3. Check chunk quality in database
-4. Verify embedding dimensions (should be 768)
+4. Verify embedding dimensions (should be 3072)
 
 ### Getting Help
 
@@ -759,7 +762,7 @@ POST /api/v1/items
               │
               ├─► Generate Embeddings (batch)
               │        │
-              │        └─► Gemini models/gemini-embedding-001
+              │        └─► Gemini gemini-embedding-2
               │
               ├─► Store Chunks in item_chunks
               │
@@ -780,7 +783,7 @@ POST /api/v1/chat/ask
      │
      ├─► Embed Query
      │        │
-     │        └─► Gemini models/gemini-embedding-001
+     │        └─► Gemini gemini-embedding-2
      │
      ├─► Vector Search
      │        │
