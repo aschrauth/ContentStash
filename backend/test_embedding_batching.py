@@ -136,24 +136,64 @@ def test_failed_embedding_keeps_existing_chunks() -> None:
     assert collection.docs == [{"item_id": "i1", "text": "old"}]
 
 
-def test_generate_content_falls_back_on_error() -> None:
-    calls = []
+class _FakeModels:
+    def __init__(self, behaviour):
+        self.behaviour = behaviour  # model -> exception or text
+        self.calls = []
 
-    def fake(prompt, model):
-        calls.append(model)
-        if model == "primary":
-            raise GeminiAPIError("503 UNAVAILABLE")
-        return "ok"
+    def generate_content(self, model, contents, config=None):
+        self.calls.append((model, config.http_options.timeout if config and config.http_options else None))
+        result = self.behaviour[model]
+        if isinstance(result, Exception):
+            raise result
+        return type("Resp", (), {"text": result})()
 
-    original = gemini_service.generate_content
-    gemini_service.generate_content = fake
+
+def _with_fake_client(behaviour, fn):
+    fake = _FakeModels(behaviour)
+    original_client = gemini_service._client
+    original_configured = getattr(gemini_service, "_is_configured", False)
+    original_cooldowns = dict(gemini_service._cooldown_until)
+    gemini_service._client = type("Client", (), {"models": fake})()
+    gemini_service._is_configured = True
+    gemini_service._cooldown_until.clear()
     try:
-        result = gemini_service.generate_content_with_fallback("p", model="primary", fallback_model="backup")
+        return fn(fake)
     finally:
-        gemini_service.generate_content = original
+        gemini_service._client = original_client
+        gemini_service._is_configured = original_configured
+        gemini_service._cooldown_until.clear()
+        gemini_service._cooldown_until.update(original_cooldowns)
 
-    assert result == "ok"
-    assert calls == ["primary", "backup"]
+
+def test_primary_model_answers_with_short_timeout() -> None:
+    def run(fake):
+        assert gemini_service.generate_content_with_fallback("p", model="primary", fallback_model="backup") == "best"
+        assert fake.calls == [("primary", 10_000)]
+
+    _with_fake_client({"primary": "best", "backup": "ok"}, run)
+
+
+def test_fallback_is_immediate_and_primary_cools_down() -> None:
+    def run(fake):
+        first = gemini_service.generate_content_with_fallback("p", model="primary", fallback_model="backup")
+        second = gemini_service.generate_content_with_fallback("p", model="primary", fallback_model="backup")
+        assert first == second == "ok"
+        # One primary attempt (no retry), then the cooldown skips it.
+        assert [m for m, _ in fake.calls] == ["primary", "backup", "backup"]
+
+    _with_fake_client({"primary": GeminiAPIError("503 UNAVAILABLE"), "backup": "ok"}, run)
+
+
+def test_primary_is_retried_after_cooldown() -> None:
+    def run(fake):
+        gemini_service.generate_content_with_fallback("p", model="primary", fallback_model="backup")
+        gemini_service._cooldown_until["primary"] = 0.0  # cooldown expired
+        fake.behaviour["primary"] = "best"
+        assert gemini_service.generate_content_with_fallback("p", model="primary", fallback_model="backup") == "best"
+        assert "primary" not in gemini_service._cooldown_until
+
+    _with_fake_client({"primary": TimeoutError("read timeout"), "backup": "ok"}, run)
 
 
 if __name__ == "__main__":

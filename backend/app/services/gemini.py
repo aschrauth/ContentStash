@@ -21,6 +21,14 @@ GEMINI_MODEL_TEXT_FAST = "gemini-3.5-flash-lite"
 GEMINI_MODEL_TEXT_REASONING = "gemini-3.8-flash"
 # Used when the reasoning model is overloaded (503) or rate limited.
 GEMINI_MODEL_TEXT_REASONING_FALLBACK = GEMINI_MODEL_TEXT_FAST
+
+# Free-tier requests are "sheddable": under load, Google refuses them (503)
+# or queues them until they time out (504). The primary chat model gets one
+# short attempt, then we fall back and skip it for a cooldown period.
+PRIMARY_MODEL_TIMEOUT_MS = 10_000
+PRIMARY_MODEL_COOLDOWN_SECONDS = 600
+# Upper bound for every other request, so a stuck call can't hang forever.
+DEFAULT_REQUEST_TIMEOUT_MS = 120_000
 # 3072 dimensions by default. Must match numDimensions in the Atlas
 # vector_index. Changing the model requires re-embedding (reembed_chunks.py).
 GEMINI_MODEL_EMBEDDING = "gemini-embedding-2"
@@ -116,6 +124,8 @@ class GeminiService:
     """
     
     _instance: Optional['GeminiService'] = None
+    # model name -> time.monotonic() until which it is skipped
+    _cooldown_until: dict = {}
     _initialized: bool = False
     _client: Optional[genai.Client] = None
     
@@ -139,7 +149,10 @@ class GeminiService:
             return
         
         try:
-            self._client = genai.Client(api_key=settings.gemini_api_key)
+            self._client = genai.Client(
+                api_key=settings.gemini_api_key,
+                http_options=types.HttpOptions(timeout=DEFAULT_REQUEST_TIMEOUT_MS),
+            )
             self._is_configured = True
             logger.info("Gemini API client configured successfully")
         except Exception as e:
@@ -199,21 +212,46 @@ class GeminiService:
         prompt: str,
         model: str = GEMINI_MODEL_TEXT_REASONING,
         fallback_model: str = GEMINI_MODEL_TEXT_REASONING_FALLBACK,
+        timeout_ms: int = PRIMARY_MODEL_TIMEOUT_MS,
     ) -> str:
         """
-        Generate content with `model`, retrying once with `fallback_model` if
-        the first model fails (e.g. free-tier 503 overload or a per-model
-        rate limit).
+        Try `model` once with a short timeout and no retries. If it fails
+        (503 overload, 504 deadline, timeout, 429 quota, ...), answer with
+        `fallback_model` and skip `model` for PRIMARY_MODEL_COOLDOWN_SECONDS.
         """
-        try:
+        self._check_configured()
+        if not fallback_model or fallback_model == model:
             return self.generate_content(prompt=prompt, model=model)
-        except GeminiAPIKeyNotConfiguredError:
-            raise
-        except GeminiServiceError as e:
-            if not fallback_model or fallback_model == model:
-                raise
-            logger.warning(f"{model} failed ({str(e)[:120]}); falling back to {fallback_model}")
+
+        cooldown_left = self._cooldown_until.get(model, 0.0) - time.monotonic()
+        if cooldown_left > 0:
+            logger.info(f"Skipping {model} for {cooldown_left:.0f}s more; using {fallback_model}")
             return self.generate_content(prompt=prompt, model=fallback_model)
+
+        started = time.monotonic()
+        try:
+            response = self._client.models.generate_content(
+                model=model,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    http_options=types.HttpOptions(timeout=timeout_ms)
+                ),
+            )
+            text = response.text if response else ""
+            if text:
+                self._cooldown_until.pop(model, None)
+                logger.info(f"{model} answered in {time.monotonic() - started:.1f}s")
+                return text
+            logger.warning(f"Empty response from {model}; using {fallback_model}")
+        except Exception as e:
+            self._cooldown_until[model] = time.monotonic() + PRIMARY_MODEL_COOLDOWN_SECONDS
+            logger.warning(
+                f"{model} failed after {time.monotonic() - started:.1f}s "
+                f"({type(e).__name__}: {str(e)[:120]}); using {fallback_model} "
+                f"and skipping {model} for {PRIMARY_MODEL_COOLDOWN_SECONDS // 60} min"
+            )
+
+        return self.generate_content(prompt=prompt, model=fallback_model)
 
     @retry_with_exponential_backoff(max_retries=1, base_delay=5.0)
     def embed_content(
