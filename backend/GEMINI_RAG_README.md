@@ -24,7 +24,7 @@ The Gemini RAG (Retrieval-Augmented Generation) system is an intelligent content
 - **Auto-Categorization**: AI-generated tags, topics, and summaries for saved items
 - **Semantic Search**: Find content by meaning, not just keywords
 - **Chat/Ask with Citations**: Ask questions and get answers with quoted sources
-- **Vector Search**: MongoDB Atlas Vector Search for fast, accurate retrieval
+- **Hybrid Search**: MongoDB Atlas Vector Search plus Atlas Search full-text (BM25), fused by rank, so exact names and codes are found too
 - **Cost-Optimized**: Uses Gemini Flash-Lite models for efficient processing
 
 ### Architecture Overview
@@ -60,7 +60,7 @@ The Gemini RAG (Retrieval-Augmented Generation) system is an intelligent content
 ┌─────────────────────────────────────────────────────────────┐
 │                    RAG Query Pipeline                        │
 │  1. Embed query (gemini-embedding-2)                         │
-│  2. Vector search in item_chunks (MongoDB Atlas)             │
+│  2. Vector + full-text search in item_chunks, rank-fused     │
 │  3. Retrieve top K relevant chunks                           │
 │  4. Generate answer with citations (Flash-Lite)              │
 └────────────────────────┬────────────────────────────────────┘
@@ -113,9 +113,11 @@ Key dependencies:
 - `motor`: Async MongoDB driver
 - `pymongo`: MongoDB driver
 
-### Step 3: Set Up MongoDB Atlas Vector Search Index
+### Step 3: Set Up the MongoDB Atlas Search Indexes
 
-**This is a critical step!** The system will not work without the vector search index.
+**This is a critical step!** Chat retrieval needs two indexes on `item_chunks`:
+`vector_index` (vector search) and `text_index` (full-text search). Without
+`text_index`, retrieval still works but keyword matches are lost.
 
 Follow the detailed instructions in [`VECTOR_SEARCH_SETUP.md`](VECTOR_SEARCH_SETUP.md) to:
 
@@ -143,6 +145,15 @@ In MongoDB Atlas UI → Search tab → Create Search Index:
     }
   ]
 }
+```
+
+Then create the full-text index with the script. It checks the M0 limit of
+3 search indexes first:
+
+```bash
+cd backend
+python create_text_search_index.py --dry-run
+python create_text_search_index.py
 ```
 
 ### Step 4: Verify Setup
@@ -231,17 +242,21 @@ The system uses Gemini 3.5 Flash-Lite to automatically generate:
 
 **How It Works:**
 
-Semantic search finds content by meaning, not just keywords:
+Search combines meaning and exact words (hybrid retrieval):
 
 1. User enters search query
-2. Query is embedded using `gemini-embedding-2`
-3. MongoDB Atlas Vector Search finds similar chunks
-4. Results ranked by cosine similarity score
+2. Query is embedded using `gemini-embedding-2` (the only Gemini call)
+3. MongoDB Atlas Vector Search finds chunks with similar meaning
+4. Atlas Search full-text (BM25) finds chunks that contain the query words
+5. Both ranked lists are merged with reciprocal rank fusion (RRF)
+6. Orphaned chunks are dropped and the diversity filter picks the top K
 
 **Key Features:**
 
 - Finds conceptually similar content
 - Works across different phrasings
+- Finds exact names, codes and rare terms ("Highway 29", a product name)
+  that the embedding alone misses
 - Filters by user ownership (security)
 - Returns top K most relevant chunks
 
@@ -262,7 +277,7 @@ Query: "machine learning tutorials"
 
 Ask questions and get AI-generated answers with proper citations:
 
-1. **Retrieval**: Vector search finds relevant chunks (K=8)
+1. **Retrieval**: Hybrid search finds relevant chunks (K=12)
 2. **Context Building**: Chunks formatted as evidence
 3. **Generation**: Gemini 3.8 Flash generates the answer (falls back to 3.5 Flash-Lite if overloaded)
 4. **Citation Extraction**: Identifies which chunks were used
@@ -296,15 +311,46 @@ Ask questions and get AI-generated answers with proper citations:
 - Implementation: [`app/services/rag.py:generate_answer()`](app/services/rag.py)
 - API endpoint: [`app/routers/chat.py:ask_question()`](app/routers/chat.py)
 
-### 5. Vector Search
+### 5. Hybrid Retrieval (Vector + Full-Text)
 
 **Technical Details:**
 
-- **Index Type**: MongoDB Atlas Vector Search
-- **Similarity Metric**: Cosine similarity
-- **Dimensions**: 3072 (matches gemini-embedding-2)
-- **Candidates**: K * 10 (for good recall/performance balance)
-- **Security**: Filtered by `owner_id`
+- **Vector side**: Atlas Vector Search index `vector_index`, cosine
+  similarity, 3072 dimensions (gemini-embedding-2), `numCandidates` 10x the
+  limit
+- **Full-text side**: Atlas Search index `text_index` on `text` and
+  `section` (English analyzer). Any query word matches; a phrase match on
+  the whole query gets a 2x boost
+- **Candidates**: each side returns K * 5 chunks (60 for chat)
+- **Fusion**: reciprocal rank fusion, `score = sum(weight / (60 + rank))`,
+  weights in `HYBRID_WEIGHTS` (1.0 each). Equal search scores share a rank.
+  A chunk found by both searches ranks above one found by only one at a
+  similar rank
+- **Where fusion runs**: one `$rankFusion` aggregation when the cluster
+  supports it (the M0 cluster on MongoDB 8.0 does). If the server rejects
+  `$rankFusion`, the two searches run as separate aggregations and
+  `reciprocal_rank_fusion()` merges them in Python with the same result
+- **Orphan check**: chunks whose saved item was deleted are dropped (a
+  `$lookup` on `saved_items`, after fusion)
+- **Diversity**: round-robin across articles, as before
+- **Fallbacks**: if the query embedding fails, full-text results are still
+  returned. `vector_search(..., hybrid=False)` runs vector search only
+- **Security**: both searches are filtered by `owner_id`
+- **Cost**: no extra Gemini calls; full-text search is part of Atlas
+
+**Scores:** in hybrid mode `score` is the fused RRF score (about
+0.01-0.035), not cosine similarity. Each result also has `ranks`, for
+example `{"vector": 3, "text": 1}`.
+
+**Comparing modes on live data:**
+
+```bash
+cd backend
+python compare_hybrid_search.py --owner <user_id> "Highway 29" "how can I sleep better"
+```
+
+This prints vector-only and hybrid top results side by side and checks that
+the Python fusion matches `$rankFusion`. It embeds each query once.
 
 **Performance:**
 
@@ -786,13 +832,17 @@ POST /api/v1/chat/ask
      │        │
      │        └─► Gemini gemini-embedding-2
      │
-     ├─► Vector Search
+     ├─► Hybrid Search ($rankFusion, or RRF in Python)
      │        │
-     │        ├─► MongoDB Atlas $vectorSearch
+     │        ├─► MongoDB Atlas $vectorSearch (vector_index)
      │        │
-     │        └─► Filter by owner_id
+     │        ├─► Atlas Search $search full-text (text_index)
+     │        │
+     │        ├─► Both filtered by owner_id
+     │        │
+     │        └─► Drop orphaned chunks, diversity filter
      │
-     ├─► Retrieve Top K Chunks (K=8)
+     ├─► Retrieve Top K Chunks (K=12)
      │
      ├─► Build Context from Chunks
      │
@@ -841,7 +891,8 @@ POST /api/v1/chat/ask
 **Purpose**: Retrieval-Augmented Generation logic
 
 **Key Functions:**
-- `vector_search()`: Semantic search using embeddings
+- `vector_search()`: Hybrid retrieval (vector + full-text, rank-fused)
+- `reciprocal_rank_fusion()`: Python RRF, used when `$rankFusion` is unavailable
 - `generate_answer()`: Generate answer with citations
 - `_build_citation_prompt()`: Construct RAG prompt
 - `_parse_answer_with_citations()`: Extract citations
@@ -948,6 +999,17 @@ Tests:
 - Embedding generation
 - Vector search functionality
 - MongoDB connection
+
+**Test Hybrid Retrieval (offline, no network):**
+```bash
+cd backend
+python test_hybrid_search.py
+```
+
+Tests:
+- Reciprocal rank fusion scores, weights, ties and duplicates
+- owner_id filters in the vector, full-text and `$rankFusion` pipelines
+- Fallbacks: Python fusion, vector-only, text-only when embedding fails
 
 **Test Auto-Categorization:**
 ```bash
@@ -1060,7 +1122,6 @@ asyncio.run(test_search())
 
 2. **Advanced Search Features**
    - Filters by date, tags, topics
-   - Hybrid search (keyword + semantic)
    - Search within specific collections
 
 3. **Improved Citations**

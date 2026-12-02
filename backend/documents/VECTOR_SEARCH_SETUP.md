@@ -4,11 +4,24 @@ This guide explains how to set up MongoDB Atlas Vector Search for the ContentSta
 
 ## Overview
 
-The ContentStash RAG system uses MongoDB Atlas Vector Search to perform semantic search over saved content chunks. This requires creating a vector search index in the MongoDB Atlas UI.
+The ContentStash RAG system uses hybrid retrieval over saved content chunks:
+MongoDB Atlas Vector Search finds chunks by meaning, and Atlas Search
+full-text (BM25) finds chunks that contain the query's words. The two ranked
+lists are merged with reciprocal rank fusion. This needs two indexes on
+`item_chunks`:
+
+| Index | Type | Used for | How to create |
+|---|---|---|---|
+| `vector_index` | Vector Search | meaning | Atlas UI (below) |
+| `text_index` | Atlas Search | exact names, codes, rare terms | `python create_text_search_index.py` |
+
+Without `text_index` chat still works, but keyword matches are lost.
 
 ## Prerequisites
 
-- MongoDB Atlas cluster (M10 or higher recommended for production)
+- MongoDB Atlas cluster. ContentStash runs on the free M0 tier, which
+  supports both index types but allows only **3 search indexes in total**
+  (vector and full-text counted together). ContentStash uses 2.
 - Access to MongoDB Atlas UI with appropriate permissions
 - Content chunks already created (save some items first)
 
@@ -84,6 +97,65 @@ Paste the following JSON configuration:
 2. Wait for the index to build (this may take a few minutes)
 3. Status will change from "Building" to "Active"
 
+## Full-Text Search Index (`text_index`)
+
+### Index Definition
+
+```json
+{
+  "mappings": {
+    "dynamic": false,
+    "fields": {
+      "text": {"type": "string", "analyzer": "lucene.english"},
+      "section": {"type": "string", "analyzer": "lucene.english"},
+      "owner_id": {"type": "token"}
+    }
+  }
+}
+```
+
+- `text`: the readable chunk text (URLs already stripped)
+- `section`: the chunk's heading path, so heading words match too
+- `owner_id`: indexed as `token` so every query can filter with `equals`
+
+The English analyzer lowercases, drops stop words and stems ("highways"
+matches "highway"). Numbers such as "29" are kept as terms.
+
+### Create It with the Script
+
+```bash
+cd backend
+python create_text_search_index.py --dry-run   # list indexes, show the plan
+python create_text_search_index.py             # create, then wait for READY
+```
+
+The script counts every search index in the `contentstash` database first.
+It stops if a new index would go over the M0 limit of 3 (pass
+`--max-indexes` on a larger tier). If `text_index` already exists with a
+different definition, the script updates it. Building takes about a minute
+for ~1,300 chunks. New and re-embedded chunks are indexed automatically.
+
+To create it in the Atlas UI instead: Search tab → Create Search Index →
+Atlas Search → JSON Editor → database `contentstash`, collection
+`item_chunks`, name `text_index`, and paste the definition above.
+
+### How Queries Use It
+
+`vector_search()` in `backend/app/services/rag.py` runs:
+
+- `$vectorSearch` on `vector_index`, filtered by `owner_id`
+- `$search` on `text_index`: a `compound` query with a `text` clause (any
+  query word, on `text` and `section`), a `phrase` clause on the whole query
+  (2x boost, slop 2), and an `equals` filter on `owner_id`
+
+Both run inside one `$rankFusion` stage (reciprocal rank fusion, constant
+60, weights in `HYBRID_WEIGHTS`). `$rankFusion` sub-pipelines cannot contain
+`$lookup` or `$project`, so the orphan-chunk check runs on the fused list.
+If the server rejects `$rankFusion`, the code runs the two searches as
+separate aggregations and fuses them in Python (`reciprocal_rank_fusion()`).
+The two paths give the same fused scores; `compare_hybrid_search.py` checks
+this on live data.
+
 ## Configuration Details
 
 ### Vector Field Configuration
@@ -125,6 +197,15 @@ Test by:
 **Cause**: Vector search index hasn't been created yet
 
 **Solution**: Follow the setup instructions above to create the index
+
+### Keyword Queries Miss Obvious Matches
+
+**Cause**: `text_index` is missing or not READY. `$search` on a missing
+index returns no results and no error, so retrieval silently falls back to
+vector results only.
+
+**Solution**: Run `python create_text_search_index.py --dry-run` to see the
+index status, then create it if it is missing.
 
 ### Error: "namespace not found"
 
@@ -173,9 +254,10 @@ cd backend && source venv/bin/activate && python list_available_models.py
 
 ### Cluster Tier
 
-- **M0/M2/M5 (Free/Shared)**: Vector search not available
-- **M10+**: Recommended for production use
-- **M30+**: Better performance for large datasets
+- **M0 (Free)**: Vector Search, Atlas Search and `$rankFusion` all work
+  (checked on MongoDB 8.0, December 2026). Limit: 3 search indexes in total
+- **Flex**: up to 10 search indexes
+- **M10+**: no index limit; better performance for large datasets
 
 ### Index Size
 
@@ -184,7 +266,8 @@ cd backend && source venv/bin/activate && python list_available_models.py
 
 ### Query Performance
 
-- `numCandidates`: Set to `k * 10` for good recall/performance balance
+- `numCandidates`: Set to 10x the vector limit for good recall/performance balance
+- Each search returns `k * 5` candidates (60 for chat) before fusion
 - Increase for better recall, decrease for faster queries
 - Filter by `owner_id` reduces search space significantly
 
@@ -200,4 +283,4 @@ If you encounter issues:
 1. Check backend logs for detailed error messages
 2. Verify all configuration matches this guide
 3. Ensure Gemini API key is properly configured
-4. Confirm MongoDB Atlas cluster tier supports vector search (M10+)
+4. Confirm both `vector_index` and `text_index` are READY (`python create_text_search_index.py --dry-run`)

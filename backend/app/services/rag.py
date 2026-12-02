@@ -1,8 +1,10 @@
 """
 RAG (Retrieval-Augmented Generation) service for chat-based search.
 """
-from typing import List, Dict, Optional
+import asyncio
 import logging
+from typing import List, Dict, Optional
+
 from app.config import settings
 from app.database import get_database
 from app.models.chat import Citation
@@ -15,165 +17,350 @@ from app.services.embedding import embed_query
 
 logger = logging.getLogger(__name__)
 
-async def vector_search(query: str, owner_id: str, k: int = 8, max_chunks_per_item: int = 2) -> List[Dict]:
+# Atlas index names on item_chunks. See documents/VECTOR_SEARCH_SETUP.md.
+VECTOR_INDEX_NAME = "vector_index"
+TEXT_INDEX_NAME = "text_index"
+
+# Reciprocal rank fusion: score = sum(weight / (RRF_K + rank)), rank from 1.
+# 60 is the usual constant and the one $rankFusion uses, so both paths rank
+# the same way.
+RRF_K = 60
+HYBRID_WEIGHTS = {"vector": 1.0, "text": 1.0}
+
+# Set to False after the server rejects $rankFusion; later queries then fuse
+# in Python without trying it again.
+_rank_fusion_supported: Optional[bool] = None
+
+
+def _vector_search_stage(query_embedding: List[float], owner_id: str, limit: int) -> Dict:
+    return {
+        "$vectorSearch": {
+            "index": VECTOR_INDEX_NAME,
+            "path": "embedding",
+            "queryVector": query_embedding,
+            "numCandidates": limit * 10,
+            "limit": limit,
+            "filter": {"owner_id": owner_id},  # Security: only the user's chunks
+        }
+    }
+
+
+def _text_search_stage(query: str, owner_id: str) -> Dict:
+    """Atlas Search (BM25) over chunk text and heading path.
+
+    The text clause matches any query term. The phrase clause lifts chunks
+    that contain the query words together, such as "Highway 29".
     """
-    Perform semantic search using MongoDB Atlas Vector Search with diversity.
-    
-    This function:
-    1. Embeds the query using GEMINI_MODEL_EMBEDDING (with a query prefix)
-    2. Executes MongoDB Atlas $vectorSearch aggregation on item_chunks
-    3. Filters by owner_id for security
-    4. Applies diversity filtering to ensure multiple unique articles
-    5. Returns top K most similar chunks with scores and metadata
-    
+    return {
+        "$search": {
+            "index": TEXT_INDEX_NAME,
+            "compound": {
+                "must": [{"text": {"query": query, "path": ["text", "section"]}}],
+                "should": [{
+                    "phrase": {
+                        "query": query,
+                        "path": "text",
+                        "slop": 2,
+                        "score": {"boost": {"value": 2}},
+                    }
+                }],
+                "filter": [{"equals": {"path": "owner_id", "value": owner_id}}],
+            },
+        }
+    }
+
+
+def _orphan_filter_stages() -> List[Dict]:
+    """Drop chunks whose parent saved item no longer exists."""
+    return [
+        {
+            "$lookup": {
+                "from": "saved_items",
+                "let": {"item_id_str": "$item_id"},
+                "pipeline": [
+                    {"$match": {"$expr": {"$eq": [{"$toString": "$_id"}, "$$item_id_str"]}}},
+                    {"$project": {"_id": 1}},
+                ],
+                "as": "item_info",
+            }
+        },
+        {"$match": {"item_info": {"$ne": []}}},
+        {"$project": {"item_info": 0}},
+    ]
+
+
+def _chunk_projection(score_meta: str, score_details: bool = False) -> Dict:
+    projection = {
+        "_id": 1,
+        "item_id": 1,
+        "text": 1,
+        "section": 1,
+        "chunk_index": 1,
+        "owner_id": 1,
+        "score": {"$meta": score_meta},
+    }
+    if score_details:
+        projection["score_details"] = {"$meta": "scoreDetails"}
+    return {"$project": projection}
+
+
+def build_vector_pipeline(query_embedding: List[float], owner_id: str, limit: int) -> List[Dict]:
+    return [
+        _vector_search_stage(query_embedding, owner_id, limit),
+        _chunk_projection("vectorSearchScore"),
+        *_orphan_filter_stages(),
+        {"$limit": limit},
+    ]
+
+
+def build_text_pipeline(query: str, owner_id: str, limit: int) -> List[Dict]:
+    return [
+        _text_search_stage(query, owner_id),
+        {"$limit": limit},
+        _chunk_projection("searchScore"),
+        *_orphan_filter_stages(),
+    ]
+
+
+def build_rank_fusion_pipeline(
+    query: str, query_embedding: List[float], owner_id: str, limit: int
+) -> List[Dict]:
+    """One aggregation that runs both searches and fuses them server side.
+
+    $rankFusion sub-pipelines may not contain $lookup or $project, so the
+    orphan check runs on the fused list.
+    """
+    return [
+        {
+            "$rankFusion": {
+                "input": {
+                    "pipelines": {
+                        "vector": [_vector_search_stage(query_embedding, owner_id, limit)],
+                        "text": [_text_search_stage(query, owner_id), {"$limit": limit}],
+                    }
+                },
+                "combination": {"weights": dict(HYBRID_WEIGHTS)},
+                "scoreDetails": True,
+            }
+        },
+        _chunk_projection("score", score_details=True),
+        *_orphan_filter_stages(),
+        {"$limit": limit},
+    ]
+
+
+def reciprocal_rank_fusion(
+    ranked_lists: Dict[str, List[Dict]],
+    weights: Optional[Dict[str, float]] = None,
+    k: int = RRF_K,
+) -> List[Dict]:
+    """Merge ranked chunk lists with reciprocal rank fusion.
+
+    Each list must be sorted best first. A chunk scores
+    sum(weight / (k + rank)) over the lists it appears in, so a chunk found
+    by both searches beats one found by only one at a similar rank. The
+    original search scores are ignored: vector and BM25 scores are on
+    different scales.
+
+    Chunks with equal search scores in one list share a rank (1, 2, 2, 4),
+    as in $rankFusion.
+
+    Returns copies of the chunks, best first, with `score` set to the fused
+    score and `ranks` mapping list name to 1-based rank. Ties keep the order
+    in which chunks were first seen.
+    """
+    weights = weights or {}
+    fused: Dict[str, Dict] = {}
+    for name, chunks in ranked_lists.items():
+        weight = weights.get(name, 1.0)
+        rank = 0
+        previous_score = None
+        for position, chunk in enumerate(chunks, start=1):
+            raw_score = chunk.get("score")
+            if raw_score is None or raw_score != previous_score:
+                rank = position
+            previous_score = raw_score
+            chunk_id = str(chunk["_id"])
+            entry = fused.get(chunk_id)
+            if entry is None:
+                entry = {**chunk, "score": 0.0, "ranks": {}}
+                fused[chunk_id] = entry
+            if name in entry["ranks"]:
+                continue  # Duplicate within one list: keep its best rank.
+            entry["ranks"][name] = rank
+            entry["score"] += weight / (k + rank)
+    return sorted(fused.values(), key=lambda c: c["score"], reverse=True)
+
+
+def _ranks_from_score_details(details: Optional[Dict]) -> Dict[str, int]:
+    """Read per-pipeline ranks out of $rankFusion scoreDetails."""
+    ranks = {}
+    for entry in (details or {}).get("details", []):
+        name = entry.get("inputPipelineName")
+        rank = entry.get("rank")
+        if name and isinstance(rank, int) and rank > 0:
+            ranks[name] = rank
+    return ranks
+
+
+def _is_unsupported_stage_error(error: Exception) -> bool:
+    message = str(error).lower()
+    return "rankfusion" in message and (
+        "unrecognized" in message or "not supported" in message or "not allowed" in message
+    )
+
+
+async def _aggregate(db, pipeline: List[Dict], limit: int, label: str) -> List[Dict]:
+    """Run one search aggregation; log and return [] on failure."""
+    try:
+        cursor = db.item_chunks.aggregate(pipeline)
+        return await cursor.to_list(length=limit)
+    except Exception as e:
+        error_msg = str(e)
+        if "namespace not found" in error_msg.lower():
+            logger.error(
+                "Collection 'item_chunks' not found. No chunks have been created yet. "
+                "Save some items first to generate chunks."
+            )
+        else:
+            logger.error(f"MongoDB aggregation error during {label} search: {error_msg}")
+        return []
+
+
+async def _hybrid_search_chunks(
+    db, query: str, query_embedding: List[float], owner_id: str, limit: int
+) -> List[Dict]:
+    """Vector + full-text chunks fused by rank. Prefers $rankFusion."""
+    global _rank_fusion_supported
+
+    if _rank_fusion_supported is not False:
+        pipeline = build_rank_fusion_pipeline(query, query_embedding, owner_id, limit)
+        try:
+            cursor = db.item_chunks.aggregate(pipeline)
+            chunks = await cursor.to_list(length=limit)
+            _rank_fusion_supported = True
+            for chunk in chunks:
+                chunk["ranks"] = _ranks_from_score_details(chunk.pop("score_details", None))
+            return chunks
+        except Exception as e:
+            if _is_unsupported_stage_error(e):
+                _rank_fusion_supported = False
+                logger.warning("$rankFusion is not supported on this cluster; fusing in Python")
+            else:
+                logger.warning(f"$rankFusion query failed, fusing in Python instead: {e}")
+
+    vector_chunks, text_chunks = await asyncio.gather(
+        _aggregate(db, build_vector_pipeline(query_embedding, owner_id, limit), limit, "vector"),
+        _aggregate(db, build_text_pipeline(query, owner_id, limit), limit, "text"),
+    )
+    fused = reciprocal_rank_fusion(
+        {"vector": vector_chunks, "text": text_chunks}, HYBRID_WEIGHTS
+    )
+    return fused[:limit]
+
+
+async def vector_search(
+    query: str,
+    owner_id: str,
+    k: int = 8,
+    max_chunks_per_item: int = 2,
+    hybrid: bool = True,
+) -> List[Dict]:
+    """
+    Retrieve the chunks most relevant to a query, with article diversity.
+
+    By default this is hybrid retrieval:
+    1. Embeds the query with GEMINI_MODEL_EMBEDDING (one Gemini call)
+    2. Runs Atlas $vectorSearch (`vector_index`) and Atlas Search full-text
+       BM25 (`text_index`) over item_chunks, both filtered by owner_id
+    3. Fuses the two ranked lists with reciprocal rank fusion, in one
+       $rankFusion aggregation or, where that is unavailable, in Python
+    4. Drops orphaned chunks whose saved item was deleted
+    5. Applies the round-robin diversity filter and returns the top k
+
+    The full-text side finds exact names, codes and rare terms that the
+    embedding misses. If the query embedding fails, the full-text results
+    are still returned. With hybrid=False only vector search runs.
+
     Args:
         query: The search query text
         owner_id: User ID to filter chunks (security)
         k: Number of top results to return (default: 8)
         max_chunks_per_item: Maximum chunks per article to ensure diversity (default: 2)
-        
+        hybrid: Also run full-text search and fuse the results (default: True)
+
     Returns:
-        List of dicts with keys: chunk_id, item_id, text, score, chunk_index
-        Returns empty list on errors or if no results found
-        
+        List of dicts with keys: chunk_id, item_id, text, section, score,
+        chunk_index, ranks. `score` is the fused RRF score in hybrid mode
+        (about 0.01-0.035) and the vector similarity otherwise. `ranks` maps
+        "vector"/"text" to the chunk's 1-based rank in each search.
+        Returns an empty list on errors or if nothing is found.
+
     Raises:
         Does not raise exceptions - returns empty list on errors
     """
     try:
-        # Check if Gemini service is available
         if not gemini_service.is_available():
             logger.warning("Gemini service not available for vector search")
             return []
-        
-        # Step 1: Embed the query
+
+        query_embedding: Optional[List[float]] = None
         try:
             query_embedding = embed_query(query)
-            if not query_embedding:
+            if query_embedding:
+                logger.info(f"Query embedded successfully (dimension: {len(query_embedding)})")
+            else:
                 logger.error("Failed to generate query embedding - empty result")
-                return []
-            logger.info(f"Query embedded successfully (dimension: {len(query_embedding)})")
         except GeminiServiceError as e:
             logger.error(f"Gemini service error during embedding: {str(e)}")
+
+        if not query_embedding and not hybrid:
             return []
-        
-        # Step 2: Execute MongoDB Atlas Vector Search
+
         db = get_database()
-        
-        # Retrieve more chunks initially to ensure diversity
-        # We'll filter down to k chunks with diversity constraints
-        retrieval_limit = k * 5  # Get 5x more chunks for diversity filtering (increased from 3x)
-        
-        # MongoDB Atlas Vector Search aggregation pipeline.
-        # We filter by owner_id in vectorSearch, then join with saved_items
-        # to ensure each chunk still has a valid parent item.
-        pipeline = [
-            {
-                "$vectorSearch": {
-                    "index": "vector_index",  # Name of the Atlas Search index
-                    "path": "embedding",       # Field containing embeddings
-                    "queryVector": query_embedding,
-                    "numCandidates": retrieval_limit * 10,   # Number of candidates to consider
-                    "limit": retrieval_limit,                 # Get more candidates for diversity
-                    "filter": {
-                        "owner_id": owner_id   # Security: only search user's chunks
-                    }
-                }
-            },
-            {
-                "$project": {
-                    "_id": 1,
-                    "item_id": 1,
-                    "text": 1,
-                    "section": 1,
-                    "chunk_index": 1,
-                    "owner_id": 1,
-                    "score": {"$meta": "vectorSearchScore"}
-                }
-            },
-            {
-                # Join with saved_items to verify parent item exists.
-                "$lookup": {
-                    "from": "saved_items",
-                    "let": {"item_id_str": "$item_id"},
-                    "pipeline": [
-                        {
-                            "$match": {
-                                "$expr": {
-                                    "$eq": [{"$toString": "$_id"}, "$$item_id_str"]
-                                }
-                            }
-                        },
-                    ],
-                    "as": "item_info"
-                }
-            },
-            {
-                # Filter out orphaned chunks where parent item does not exist.
-                "$match": {
-                    "item_info": {"$ne": []}  # Item must exist
-                }
-            },
-            {
-                # Remove the joined item_info field from results
-                "$project": {
-                    "item_info": 0
-                }
-            },
-            {
-                # Limit to retrieval_limit after filtering
-                "$limit": retrieval_limit
-            }
-        ]
-        
-        logger.info(f"Executing vector search for owner_id={owner_id}, k={k}, retrieval_limit={retrieval_limit}")
-        
-        try:
-            cursor = db.item_chunks.aggregate(pipeline)
-            chunks = await cursor.to_list(length=retrieval_limit)
-            
-            if not chunks:
-                logger.info(f"No chunks found for query: '{query[:50]}...'")
-                return []
-            
-            # Format results
-            all_results = []
-            for chunk in chunks:
-                all_results.append({
-                    "chunk_id": str(chunk["_id"]),
-                    "item_id": chunk["item_id"],
-                    "text": chunk["text"],
-                    "section": chunk.get("section") or "",
-                    "score": chunk.get("score", 0.0),
-                    "chunk_index": chunk["chunk_index"]
-                })
-            
-            # Apply diversity filtering with Round-Robin approach
-            # This ensures multi-article diversity while allowing long articles 
-            # to provide more context if relevant.
-            diverse_results = _apply_diversity_filter(all_results, k)
-            
-            return diverse_results
-            
-        except Exception as e:
-            error_msg = str(e)
-            
-            # Check for common errors
-            if "index not found" in error_msg.lower() or "no such index" in error_msg.lower():
-                logger.error(
-                    "MongoDB Atlas Vector Search index 'vector_index' not found. "
-                    "Please create the index in Atlas UI on the 'item_chunks' collection. "
-                    "Index should be on 'embedding' field with 3072 dimensions, cosine similarity."
-                )
-            elif "namespace not found" in error_msg.lower():
-                logger.error(
-                    "Collection 'item_chunks' not found. No chunks have been created yet. "
-                    "Save some items first to generate chunks."
-                )
-            else:
-                logger.error(f"MongoDB aggregation error during vector search: {error_msg}")
-            
+        # Retrieve more chunks than k so the diversity filter has a choice.
+        retrieval_limit = k * 5
+
+        if query_embedding and hybrid:
+            mode = "hybrid"
+            chunks = await _hybrid_search_chunks(db, query, query_embedding, owner_id, retrieval_limit)
+        elif query_embedding:
+            mode = "vector"
+            chunks = await _aggregate(
+                db, build_vector_pipeline(query_embedding, owner_id, retrieval_limit), retrieval_limit, "vector"
+            )
+        else:
+            mode = "text"
+            logger.warning("Query embedding unavailable; using full-text search only")
+            chunks = await _aggregate(
+                db, build_text_pipeline(query, owner_id, retrieval_limit), retrieval_limit, "text"
+            )
+
+        logger.info(
+            f"{mode} search for owner_id={owner_id}, k={k}, retrieval_limit={retrieval_limit}: "
+            f"{len(chunks)} chunks"
+        )
+        if not chunks:
+            logger.info(f"No chunks found for query: '{query[:50]}...'")
             return []
-        
+
+        all_results = [
+            {
+                "chunk_id": str(chunk["_id"]),
+                "item_id": chunk["item_id"],
+                "text": chunk["text"],
+                "section": chunk.get("section") or "",
+                "score": chunk.get("score", 0.0),
+                "chunk_index": chunk["chunk_index"],
+                "ranks": chunk.get("ranks") or {mode: rank},
+            }
+            for rank, chunk in enumerate(chunks, start=1)
+        ]
+
+        # Round-robin across articles so several sources are represented
+        # while long, relevant articles can still contribute more.
+        return _apply_diversity_filter(all_results, k)
+
     except Exception as e:
         logger.error(f"Unexpected error in vector_search: {str(e)}")
         return []
