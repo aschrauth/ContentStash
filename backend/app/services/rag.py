@@ -84,6 +84,7 @@ async def vector_search(query: str, owner_id: str, k: int = 8, max_chunks_per_it
                     "_id": 1,
                     "item_id": 1,
                     "text": 1,
+                    "section": 1,
                     "chunk_index": 1,
                     "owner_id": 1,
                     "score": {"$meta": "vectorSearchScore"}
@@ -141,6 +142,7 @@ async def vector_search(query: str, owner_id: str, k: int = 8, max_chunks_per_it
                     "chunk_id": str(chunk["_id"]),
                     "item_id": chunk["item_id"],
                     "text": chunk["text"],
+                    "section": chunk.get("section") or "",
                     "score": chunk.get("score", 0.0),
                     "chunk_index": chunk["chunk_index"]
                 })
@@ -431,10 +433,13 @@ async def _build_evidence_from_chunks(chunks: List[Dict]) -> tuple:
     
     for chunk in chunks:
         text = chunk.get('text', '')
-        # Truncate very long chunks to keep token usage within context limits
-        # Each chunk is ~500 tokens, which maps to ~2500-4000 chars.
+        # Chunks target ~400 words (~2,500 chars); this only guards against
+        # unusually long ones.
         if len(text) > 4000:
             text = text[:4000] + "..."
+        section = chunk.get('section')
+        if section:
+            text = f"(Section: {section})\n{text}"
         
         # Fetch item metadata to get the title
         item_metadata = await _get_item_metadata(chunk)

@@ -38,7 +38,7 @@ The Gemini RAG (Retrieval-Augmented Generation) system is an intelligent content
 ┌─────────────────────────────────────────────────────────────┐
 │              Background Processing Pipeline                  │
 │  1. Extract content → archived_text                          │
-│  2. Chunk text (500 tokens, 75 overlap)                      │
+│  2. Chunk text (~400 words, by section)                       │
 │  3. Generate embeddings (gemini-embedding-2)                 │
 │  4. Store chunks in item_chunks collection                   │
 │  5. Generate auto-categorization (Flash-Lite)                │
@@ -171,7 +171,7 @@ This will:
 When a user saves content, the system automatically:
 
 1. **Extracts Content**: Fetches and extracts text from the URL
-2. **Chunks Text**: Splits into ~500 token chunks with 75 token overlap
+2. **Chunks Text**: Splits into structure-aware chunks of about 400 words that follow headings and paragraphs
 3. **Generates Embeddings**: Creates 3072-dimensional vectors using `gemini-embedding-2`
 4. **Stores Chunks**: Saves to `item_chunks` collection with embeddings
 
@@ -183,12 +183,12 @@ When a user saves content, the system automatically:
 
 **Technical Details:**
 
-- **Chunk Size**: 500 tokens (approximate, using whitespace tokenization)
-- **Overlap**: 75 tokens between consecutive chunks
+- **Chunking** (`app/services/chunking.py`, version `structured-v1`): text is split at blank lines and Markdown headings, then packed into chunks of about 400 words (~500 tokens). A chunk ends at a heading once it is half full, so sections stay together. Oversized paragraphs and transcripts are split at sentence ends. Transcript paragraphs broken mid-sentence are rejoined. Consecutive chunks overlap by up to 60 words of whole paragraphs or sentences.
+- **Stored chunk text**: readable text. Markdown link targets, image URLs, emphasis marks and divider lines are removed; paragraph breaks are kept. Each chunk stores its heading path in `section`. The full original text stays in `saved_items.archived_text`.
 - **Embedding Model**: `gemini-embedding-2` (3072 dimensions)
-- **Embedding input format** (`app/services/embedding.py`): `gemini-embedding-2` has no `task_type`, so the task goes in a text prefix. Chunks are embedded as `title: {title} | text: {chunk}` (`title: none` when unknown) and queries as `task: search result | query: {query}`. The stored chunk text has no prefix.
+- **Embedding input format** (`app/services/embedding.py`): `gemini-embedding-2` has no `task_type`, so the task goes in a text prefix. Chunks are embedded as `title: {title} | text: {section}: {chunk}` (`title: none` when unknown) and queries as `task: search result | query: {query}`. The stored chunk text has no prefix.
 - **Batching**: at most 100 texts per embed request. The free tier allows 100 texts and 30,000 tokens per minute (each text in a batch counts as one request), so long items are split into batches of about 24k estimated tokens with a 61-second pause between batches.
-- **Re-embedding**: `python reembed_chunks.py` re-embeds items whose chunks are missing or came from an older model. It is safe to stop and rerun.
+- **Re-embedding**: `python reembed_chunks.py` re-embeds items whose chunks are missing or came from an older model or chunker version. It caps each run at 900 texts so chat searches and new saves still have quota that day (the free tier allows 1,000 per day). It is safe to stop and rerun.
 - **Storage**: MongoDB `item_chunks` collection
 
 **Code Reference:**
@@ -450,7 +450,7 @@ python migrate_existing_items.py --skip-categorization
 For each item without chunks:
 
 1. **Validates**: Checks if item has `archived_text`
-2. **Chunks**: Splits text into 500-token chunks with 75-token overlap
+2. **Chunks**: Splits text into structure-aware chunks of about 400 words
 3. **Embeds**: Generates 3072-dimensional embeddings
 4. **Stores**: Saves chunks to `item_chunks` collection
 5. **Categorizes**: Generates tags, topic, and summary (unless skipped)
@@ -530,10 +530,11 @@ The system is designed to minimize API costs while maintaining quality.
 ### Token Limits and Chunking Strategy
 
 **Chunking Parameters:**
-- **Chunk Size**: 500 tokens
+- **Chunk Size**: about 400 words (~500 tokens), measured on readable text
   - Large enough for context
   - Small enough for focused retrieval
-- **Overlap**: 75 tokens
+  - Chunks follow headings and paragraphs, and never end mid-sentence unless a single sentence is huge
+- **Overlap**: up to 60 words of whole paragraphs or sentences
   - Prevents information loss at boundaries
   - Maintains context across chunks
 
@@ -815,9 +816,9 @@ POST /api/v1/chat/ask
 - `estimate_token_count()`: Approximate token counting
 
 **Algorithm:**
-- Whitespace-based tokenization
-- Sliding window with overlap
-- Configurable chunk size and overlap
+- Split at blank lines and Markdown headings, tracking the heading path
+- Pack blocks up to the target size; split oversized blocks at sentence ends
+- Overlap by whole paragraphs or sentences
 
 #### 2. Gemini Service (`app/services/gemini.py`)
 
@@ -889,7 +890,10 @@ POST /api/v1/chat/ask
   item_id: "507f191e810c19729de860ea",  // Reference to saved_items
   owner_id: "507f1f77bcf86cd799439011",  // User ID for filtering
   chunk_index: 0,                         // Position in original text
-  text: "Chunk content here...",          // ~500 tokens
+  text: "Chunk content here...",          // ~400 words, readable text
+  section: "Guide > Step 1",              // heading path ("" if none)
+  embedding_model: "gemini-embedding-2",
+  chunker: "structured-v1",
   embedding: [0.123, -0.456, ...],        // 3072-dimensional vector
   created_at: ISODate("2024-01-15T10:30:00Z")
 }
@@ -1034,8 +1038,8 @@ asyncio.run(test_search())
 **To modify chunking strategy:**
 
 1. Edit `app/services/chunking.py`
-2. Adjust `chunk_size` and `overlap` parameters
-3. Re-process existing items with migration script
+2. Adjust `CHUNK_TARGET_WORDS` and `CHUNK_OVERLAP_WORDS`, and bump `CHUNKER_VERSION`
+3. Run `python reembed_chunks.py` (it redoes items from older chunker versions)
 
 **To customize RAG prompts:**
 

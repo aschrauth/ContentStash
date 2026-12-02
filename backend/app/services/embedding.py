@@ -6,7 +6,9 @@ to be described by a text prefix:
   - documents: "title: {title} | text: {content}"  ("title: none" if unknown)
   - queries:   "task: search result | query: {content}"
 
-Only the embedding input is prefixed. The stored chunk text stays unchanged.
+A chunk's section heading path (see chunking.py) is put at the start of its
+text, so a chunk deep in an article still says what it is about. Only the
+embedding input carries the prefix and heading; the stored text does not.
 """
 
 import asyncio
@@ -14,7 +16,7 @@ import logging
 from datetime import datetime
 from typing import List, Optional
 
-from app.services.chunking import chunk_text
+from app.services.chunking import CHUNKER_VERSION, Chunk, chunk_document
 from app.services.gemini import GEMINI_MODEL_EMBEDDING, gemini_service
 
 logger = logging.getLogger(__name__)
@@ -28,10 +30,6 @@ EMBED_BATCH_SIZE = 100
 EMBED_MAX_TOKENS_PER_BATCH = 24_000
 EMBED_BATCH_PAUSE_SECONDS = 61
 
-CHUNK_SIZE = 500
-CHUNK_OVERLAP = 75
-
-
 def resolve_embedding_title(title: Optional[str], url: Optional[str] = None) -> Optional[str]:
     """Return a usable title, or None when the title is empty or just the URL."""
     if not title:
@@ -42,9 +40,18 @@ def resolve_embedding_title(title: Optional[str], url: Optional[str] = None) -> 
     return title
 
 
-def format_document_for_embedding(text: str, title: Optional[str] = None) -> str:
+def format_document_for_embedding(
+    text: str, title: Optional[str] = None, section: Optional[str] = None
+) -> str:
     """Format a document chunk for gemini-embedding-2 retrieval."""
-    return f"title: {title or 'none'} | text: {text}"
+    body = " ".join(text.split())
+    if section:
+        body = f"{section}: {body}"
+    return f"title: {title or 'none'} | text: {body}"
+
+
+def format_chunk_for_embedding(chunk: Chunk, title: Optional[str] = None) -> str:
+    return format_document_for_embedding(chunk.text, title, chunk.section)
 
 
 def format_query_for_embedding(query: str) -> str:
@@ -83,7 +90,7 @@ def split_into_batches(inputs: List[str]) -> List[List[str]]:
 
 
 async def embed_documents(
-    chunks: List[str],
+    chunks: List[Chunk],
     title: Optional[str] = None,
     batch_pause_seconds: float = EMBED_BATCH_PAUSE_SECONDS,
 ) -> List[List[float]]:
@@ -93,7 +100,7 @@ async def embed_documents(
     Returns one embedding per chunk. Raises if any batch returns the wrong
     number of embeddings, so callers never store a partial set.
     """
-    inputs = [format_document_for_embedding(chunk, title) for chunk in chunks]
+    inputs = [format_chunk_for_embedding(chunk, title) for chunk in chunks]
     batches = split_into_batches(inputs)
     embeddings: List[List[float]] = []
 
@@ -131,7 +138,7 @@ async def chunk_and_embed_item(
 
     Returns the number of chunks stored.
     """
-    chunks = chunk_text(text, chunk_size=CHUNK_SIZE, overlap=CHUNK_OVERLAP)
+    chunks = chunk_document(text)
     if not chunks:
         return 0
 
@@ -143,9 +150,11 @@ async def chunk_and_embed_item(
             "item_id": item_id,
             "owner_id": owner_id,
             "chunk_index": idx,
-            "text": chunk,
+            "text": chunk.text,
+            "section": chunk.section,
             "embedding": embedding,
             "embedding_model": GEMINI_MODEL_EMBEDDING,
+            "chunker": CHUNKER_VERSION,
             "created_at": now,
         }
         for idx, (chunk, embedding) in enumerate(zip(chunks, embeddings))

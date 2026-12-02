@@ -43,8 +43,8 @@ sys.path.insert(0, '.')
 
 import app.database as database
 from app.database import get_item_chunks_collection
-from app.services.chunking import chunk_text
-from app.services.embedding import CHUNK_OVERLAP, CHUNK_SIZE, chunk_and_embed_item, resolve_embedding_title
+from app.services.chunking import chunk_document
+from app.services.embedding import chunk_and_embed_item, resolve_embedding_title
 from app.services.gemini import gemini_service, GeminiServiceError, GeminiRateLimitError
 from app.services.background import generate_auto_categorization
 from app.config import settings
@@ -159,7 +159,7 @@ async def process_single_item(
 
         title = resolve_embedding_title(item.get("title"), item.get("url"))
         if dry_run:
-            chunks = chunk_text(archived_text, chunk_size=CHUNK_SIZE, overlap=CHUNK_OVERLAP)
+            chunks = chunk_document(archived_text)
             logger.info(f"  [DRY RUN] Would embed and store {len(chunks)} chunks")
         else:
             try:

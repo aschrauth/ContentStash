@@ -1,18 +1,24 @@
 #!/usr/bin/env python3
 """
 Re-embed saved items whose chunks are missing or were made by an older
-embedding model.
+embedding model or an older chunker.
 
-Each stored chunk records its `embedding_model`. An item is re-embedded when
-it has archived_text and either has no chunks or has any chunk whose
-embedding_model differs from GEMINI_MODEL_EMBEDDING. That makes the script
-safe to stop and rerun: finished items are skipped.
+Each stored chunk records its `embedding_model` and `chunker`. An item is
+re-embedded when it has archived_text and either has no chunks or has any
+chunk whose embedding_model differs from GEMINI_MODEL_EMBEDDING or whose
+chunker differs from CHUNKER_VERSION. That makes the script safe to stop and
+rerun: finished items are skipped.
+
+Items still on another embedding model go first: their vectors are in a
+different space and only add noise to search. Then the newest items go
+first, since they are the most likely to be searched.
 
 Only chunks and embeddings change. Tags, topics and summaries are untouched.
 
 Usage:
     python reembed_chunks.py --dry-run     # show what would be re-embedded
     python reembed_chunks.py --limit 5     # try a few items first
+    python reembed_chunks.py --max-texts 900   # daily cap (default 900)
     python reembed_chunks.py               # re-embed everything stale
 """
 
@@ -29,14 +35,12 @@ from motor.motor_asyncio import AsyncIOMotorClient
 
 import app.database as database
 from app.config import settings
-from app.services.chunking import chunk_text
+from app.services.chunking import CHUNKER_VERSION, chunk_document
 from app.services.embedding import (
-    CHUNK_OVERLAP,
-    CHUNK_SIZE,
     EMBED_MAX_TOKENS_PER_BATCH,
     chunk_and_embed_item,
     estimate_embedding_tokens,
-    format_document_for_embedding,
+    format_chunk_for_embedding,
     resolve_embedding_title,
 )
 from app.services.gemini import (
@@ -63,6 +67,9 @@ MAX_RATE_LIMIT_RETRIES = 3
 # batch counts) and 30,000 tokens. Stay a little under both.
 EMBED_TEXTS_PER_MINUTE = 90
 EMBED_TOKENS_PER_MINUTE = EMBED_MAX_TOKENS_PER_BATCH
+# The free tier allows 1,000 embedded texts per day (reset at midnight
+# Pacific). Leave room for chat searches and new saves the same day.
+DEFAULT_MAX_TEXTS = 900
 
 
 class MinuteBudget:
@@ -103,16 +110,18 @@ def is_daily_quota_error(error: Exception) -> bool:
 
 
 async def find_stale_items(db, limit=None):
-    """Return items with text whose chunks are missing or from another model."""
+    """Return items whose chunks are missing, from another model, or from another chunker."""
     chunks = db.item_chunks
-    current_ids = set(await chunks.distinct("item_id", {"embedding_model": GEMINI_MODEL_EMBEDDING}))
-    stale_ids = set(await chunks.distinct("item_id", {"embedding_model": {"$ne": GEMINI_MODEL_EMBEDDING}}))
+    current = {"embedding_model": GEMINI_MODEL_EMBEDDING, "chunker": CHUNKER_VERSION}
+    current_ids = set(await chunks.distinct("item_id", current))
+    other_model_ids = set(await chunks.distinct("item_id", {"embedding_model": {"$ne": GEMINI_MODEL_EMBEDDING}}))
+    stale_ids = other_model_ids | set(await chunks.distinct("item_id", {"chunker": {"$ne": CHUNKER_VERSION}}))
 
     stale = []
     cursor = db.saved_items.find(
         {"archived_text": {"$exists": True, "$ne": None}},
         {"_id": 1, "owner_id": 1, "title": 1, "url": 1, "archived_text": 1},
-    )
+    ).sort("_id", -1)
     async for item in cursor:
         text = item.get("archived_text") or ""
         if len(text.strip()) < MIN_TEXT_LENGTH:
@@ -121,10 +130,11 @@ async def find_stale_items(db, limit=None):
         # Fully current items have current chunks and no stale ones.
         if item_id in current_ids and item_id not in stale_ids:
             continue
+        item["_other_model"] = item_id in other_model_ids or item_id not in current_ids | stale_ids
         stale.append(item)
-        if limit and len(stale) >= limit:
-            break
-    return stale
+    # Stable sort keeps newest-first within each group.
+    stale.sort(key=lambda item: not item["_other_model"])
+    return stale[:limit] if limit else stale
 
 
 async def reembed_item(item) -> int:
@@ -147,7 +157,7 @@ async def reembed_item(item) -> int:
     return 0
 
 
-async def main(dry_run: bool, limit, delay: float):
+async def main(dry_run: bool, limit, delay: float, max_texts: int = DEFAULT_MAX_TEXTS):
     budget = MinuteBudget(EMBED_TEXTS_PER_MINUTE, EMBED_TOKENS_PER_MINUTE)
     if not gemini_service.is_available():
         logger.error("GEMINI_API_KEY is not configured")
@@ -159,21 +169,30 @@ async def main(dry_run: bool, limit, delay: float):
 
     try:
         items = await find_stale_items(db, limit)
-        logger.info(f"Target model: {GEMINI_MODEL_EMBEDDING}")
-        logger.info(f"Items to re-embed: {len(items)}")
+        logger.info(f"Target model: {GEMINI_MODEL_EMBEDDING}, chunker: {CHUNKER_VERSION}")
+        other_model = sum(1 for item in items if item["_other_model"])
+        logger.info(f"Items to re-embed: {len(items)} ({other_model} on another model or never embedded)")
+        if dry_run:
+            texts = sum(len(chunk_document(item["archived_text"])) for item in items)
+            logger.info(f"Chunks to embed: {texts}")
         if dry_run or not items:
             for item in items[:20]:
                 logger.info(f"  {item['_id']}  {(item.get('title') or '')[:70]}")
             return 0
 
-        done = failed = total_chunks = 0
+        done = failed = total_chunks = texts_sent = 0
         start = time.time()
         for n, item in enumerate(items, 1):
             label = (item.get("title") or str(item["_id"]))[:60]
-            chunks = chunk_text(item["archived_text"], chunk_size=CHUNK_SIZE, overlap=CHUNK_OVERLAP)
+            chunks = chunk_document(item["archived_text"])
             texts = len(chunks)
-            tokens = sum(estimate_embedding_tokens(format_document_for_embedding(c, "x")) for c in chunks)
+            title = resolve_embedding_title(item.get("title"), item.get("url"))
+            tokens = sum(estimate_embedding_tokens(format_chunk_for_embedding(c, title)) for c in chunks)
+            if texts_sent + texts > max_texts:
+                logger.info(f"Reached the {max_texts}-text cap for this run; stopping. Rerun after the daily reset.")
+                break
             await budget.wait_for(texts, tokens)
+            texts_sent += texts
             try:
                 count = await reembed_item(item)
                 budget.record(texts, tokens)
@@ -204,6 +223,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--dry-run", action="store_true", help="list stale items without changing anything")
     parser.add_argument("--limit", type=int, default=None, help="only process the first N stale items")
+    parser.add_argument("--max-texts", type=int, default=DEFAULT_MAX_TEXTS,
+                        help=f"stop before embedding more than N texts (default {DEFAULT_MAX_TEXTS})")
     parser.add_argument("--delay", type=float, default=0.0, help="extra seconds to wait between items (default 0)")
     args = parser.parse_args()
-    sys.exit(asyncio.run(main(args.dry_run, args.limit, args.delay)))
+    sys.exit(asyncio.run(main(args.dry_run, args.limit, args.delay, args.max_texts)))
