@@ -3,6 +3,7 @@ RAG (Retrieval-Augmented Generation) service for chat-based search.
 """
 import asyncio
 import logging
+import re
 from typing import List, Dict, Optional
 
 from app.config import settings
@@ -25,11 +26,50 @@ TEXT_INDEX_NAME = "text_index"
 # 60 is the usual constant and the one $rankFusion uses, so both paths rank
 # the same way.
 RRF_K = 60
-HYBRID_WEIGHTS = {"vector": 1.0, "text": 1.0}
+# Full-text weight per question. Keyword matching helps most when the question
+# names something specific ("Bib Gourmand", "A4 paper", "SCARF") or is only a
+# few words long ("evals"). For longer questions about a topic, the embedding
+# understands the meaning better, and a full-weight text list pulls in items
+# that only share common words.
+TEXT_WEIGHT_SPECIFIC = 1.0
+TEXT_WEIGHT_TOPIC = 0.35
+SHORT_QUERY_WORDS = 3
+HYBRID_WEIGHTS = {"vector": 1.0, "text": TEXT_WEIGHT_SPECIFIC}
+
+_QUOTED_RE = re.compile(r"[\"“”][^\"“”]+[\"“”]")
+_WORD_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9'’.-]*")
 
 # Set to False after the server rejects $rankFusion; later queries then fuse
 # in Python without trying it again.
 _rank_fusion_supported: Optional[bool] = None
+
+
+def is_specific_query(query: str) -> bool:
+    """
+    True when a question likely depends on exact words: it is short, quotes a
+    phrase, or contains a number, an acronym or a capitalised name after the
+    first word.
+    """
+    words = _WORD_RE.findall(query or "")
+    if not words:
+        return False
+    if len(words) <= SHORT_QUERY_WORDS or _QUOTED_RE.search(query):
+        return True
+    for i, word in enumerate(words):
+        if any(ch.isdigit() for ch in word):
+            return True
+        letters = [ch for ch in word if ch.isalpha()]
+        if len(letters) >= 3 and all(ch.isupper() for ch in letters):
+            return True
+        if i > 0 and word[0].isupper() and word != "I" and not word.startswith("I'"):
+            return True
+    return False
+
+
+def hybrid_weights(query: str) -> Dict[str, float]:
+    """Fusion weights for one question (see TEXT_WEIGHT_*)."""
+    text = TEXT_WEIGHT_SPECIFIC if is_specific_query(query) else TEXT_WEIGHT_TOPIC
+    return {"vector": 1.0, "text": text}
 
 
 def _vector_search_stage(query_embedding: List[float], owner_id: str, limit: int) -> Dict:
@@ -123,7 +163,11 @@ def build_text_pipeline(query: str, owner_id: str, limit: int) -> List[Dict]:
 
 
 def build_rank_fusion_pipeline(
-    query: str, query_embedding: List[float], owner_id: str, limit: int
+    query: str,
+    query_embedding: List[float],
+    owner_id: str,
+    limit: int,
+    weights: Optional[Dict[str, float]] = None,
 ) -> List[Dict]:
     """One aggregation that runs both searches and fuses them server side.
 
@@ -139,7 +183,7 @@ def build_rank_fusion_pipeline(
                         "text": [_text_search_stage(query, owner_id), {"$limit": limit}],
                     }
                 },
-                "combination": {"weights": dict(HYBRID_WEIGHTS)},
+                "combination": {"weights": dict(weights or HYBRID_WEIGHTS)},
                 "scoreDetails": True,
             }
         },
@@ -232,9 +276,11 @@ async def _hybrid_search_chunks(
 ) -> List[Dict]:
     """Vector + full-text chunks fused by rank. Prefers $rankFusion."""
     global _rank_fusion_supported
+    weights = hybrid_weights(query)
+    logger.info(f"Hybrid weights {weights} for query: '{query[:50]}'")
 
     if _rank_fusion_supported is not False:
-        pipeline = build_rank_fusion_pipeline(query, query_embedding, owner_id, limit)
+        pipeline = build_rank_fusion_pipeline(query, query_embedding, owner_id, limit, weights)
         try:
             cursor = db.item_chunks.aggregate(pipeline)
             chunks = await cursor.to_list(length=limit)
@@ -254,7 +300,7 @@ async def _hybrid_search_chunks(
         _aggregate(db, build_text_pipeline(query, owner_id, limit), limit, "text"),
     )
     fused = reciprocal_rank_fusion(
-        {"vector": vector_chunks, "text": text_chunks}, HYBRID_WEIGHTS
+        {"vector": vector_chunks, "text": text_chunks}, weights
     )
     return fused[:limit]
 

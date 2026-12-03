@@ -323,8 +323,14 @@ Ask questions and get AI-generated answers with proper citations:
   `section` (English analyzer). Any query word matches; a phrase match on
   the whole query gets a 2x boost
 - **Candidates**: each side returns K * 5 chunks (60 for chat)
-- **Fusion**: reciprocal rank fusion, `score = sum(weight / (60 + rank))`,
-  weights in `HYBRID_WEIGHTS` (1.0 each). Equal search scores share a rank.
+- **Fusion**: reciprocal rank fusion, `score = sum(weight / (60 + rank))`.
+  Equal search scores share a rank. The vector weight is 1.0. The full-text
+  weight depends on the question (`hybrid_weights()`): 1.0
+  (`TEXT_WEIGHT_SPECIFIC`) when the question is 3 words or fewer, quotes a
+  phrase, or has a number, an acronym or a capitalised name after the first
+  word ("A4 paper", "Bib Gourmand", "SCARF"); 0.35 (`TEXT_WEIGHT_TOPIC`) for
+  longer topic questions, where shared common words would otherwise pull in
+  off-topic items.
   A chunk found by both searches ranks above one found by only one at a
   similar rank
 - **Where fusion runs**: one `$rankFusion` aggregation when the cluster
@@ -1054,6 +1060,7 @@ python test_hybrid_search.py
 
 Tests:
 - Reciprocal rank fusion scores, weights, ties and duplicates
+- Per-question weights: which questions count as specific
 - owner_id filters in the vector, full-text and `$rankFusion` pipelines
 - Fallbacks: Python fusion, vector-only, text-only when embedding fails
 

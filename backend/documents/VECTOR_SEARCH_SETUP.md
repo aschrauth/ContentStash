@@ -149,7 +149,8 @@ Atlas Search → JSON Editor → database `contentstash`, collection
   (2x boost, slop 2), and an `equals` filter on `owner_id`
 
 Both run inside one `$rankFusion` stage (reciprocal rank fusion, constant
-60, weights in `HYBRID_WEIGHTS`). `$rankFusion` sub-pipelines cannot contain
+60, weights from `hybrid_weights(query)`: full-text weight 1.0 for short or
+specific questions, 0.35 for longer topic questions). `$rankFusion` sub-pipelines cannot contain
 `$lookup` or `$project`, so the orphan-chunk check runs on the fused list.
 If the server rejects `$rankFusion`, the code runs the two searches as
 separate aggregations and fuses them in Python (`reciprocal_rank_fusion()`).

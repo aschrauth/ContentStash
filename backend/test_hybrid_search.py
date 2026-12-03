@@ -177,6 +177,47 @@ def test_rank_fusion_pipeline() -> None:
     assert pipeline[-1] == {"$limit": 40}
 
 
+def test_rank_fusion_pipeline_uses_given_weights() -> None:
+    weights = {"vector": 1.0, "text": 0.35}
+    pipeline = rag.build_rank_fusion_pipeline("how do I cook bacon well", [0.1], OWNER, 40, weights)
+    assert pipeline[0]["$rankFusion"]["combination"]["weights"] == weights
+
+
+# --- per-question weights -----------------------------------------------------
+
+def test_specific_queries() -> None:
+    for query in [
+        "evals",                                # short
+        "Flavacol",
+        "A4 paper",                             # number
+        "What did I save about Bib Gourmand?",  # capitalised name
+        "What's new with Star Trek?",
+        "notes on the SCARF model for teams",   # acronym
+        'anything that mentions "world models" at all',  # quoted
+        "what happened on Highway 29 last year",
+    ]:
+        assert rag.is_specific_query(query), query
+
+
+def test_topic_queries() -> None:
+    for query in [
+        "What's the best way to flavor popcorn?",
+        "Is autonomy important to people?",
+        "I remember something about balloons",
+        "I'm confused about evals.",
+        "how are people thinking about claude code?",  # lowercase names are missed
+        "",
+    ]:
+        assert not rag.is_specific_query(query), query
+
+
+def test_hybrid_weights() -> None:
+    assert rag.hybrid_weights("Bib Gourmand") == {"vector": 1.0, "text": rag.TEXT_WEIGHT_SPECIFIC}
+    assert rag.hybrid_weights("What's the best way to flavor popcorn?") == {
+        "vector": 1.0, "text": rag.TEXT_WEIGHT_TOPIC}
+    assert rag.TEXT_WEIGHT_TOPIC < rag.TEXT_WEIGHT_SPECIFIC
+
+
 # --- vector_search orchestration ----------------------------------------------
 
 class FakeCursor:
@@ -207,7 +248,7 @@ class FakeDB:
         self.item_chunks = FakeChunks(responses)
 
 
-def _run_search(responses, embed=lambda q: [0.1, 0.2], **kwargs):
+def _run_search(responses, embed=lambda q: [0.1, 0.2], query="Highway 29", **kwargs):
     db = FakeDB(responses)
     saved = (rag.get_database, rag.embed_query, rag.gemini_service.is_available, rag._rank_fusion_supported)
     rag.get_database = lambda: db
@@ -215,7 +256,7 @@ def _run_search(responses, embed=lambda q: [0.1, 0.2], **kwargs):
     rag.gemini_service.is_available = lambda: True
     rag._rank_fusion_supported = None
     try:
-        results = asyncio.run(rag.vector_search("Highway 29", OWNER, **kwargs))
+        results = asyncio.run(rag.vector_search(query, OWNER, **kwargs))
         flag = rag._rank_fusion_supported
     finally:
         rag.get_database, rag.embed_query, rag.gemini_service.is_available, rag._rank_fusion_supported = saved
@@ -291,6 +332,25 @@ def test_embedding_failure_uses_text_only() -> None:
 
     results, pipelines, _ = _run_search({"$search": TEXT_DOCS}, embed=broken, hybrid=False)
     assert results == [] and pipelines == []
+
+
+def test_search_passes_per_question_weights() -> None:
+    cases = [
+        # Full text weight: the top text hit (1/61) beats the 2nd vector hit (1/62).
+        ("Highway 29", rag.TEXT_WEIGHT_SPECIFIC, ["v1", "t1", "v2"]),
+        # Lower text weight: the top text hit (0.35/61) falls below it.
+        ("what is the best way to flavor popcorn", rag.TEXT_WEIGHT_TOPIC, ["v1", "v2", "t1"]),
+    ]
+    for query, text_weight, order in cases:
+        _, pipelines, _ = _run_search({"$rankFusion": VECTOR_DOCS}, query=query)
+        assert pipelines[0][0]["$rankFusion"]["combination"]["weights"]["text"] == text_weight
+
+        unsupported = OperationFailure("Unrecognized pipeline stage name: '$rankFusion'")
+        vector = [_chunk("v1", "item-a"), _chunk("v2", "item-b")]
+        text = [_chunk("t1", "item-c")]
+        results, _, _ = _run_search({"$rankFusion": unsupported, "$vectorSearch": vector, "$search": text},
+                                    query=query, k=3)
+        assert [r["chunk_id"] for r in results] == order, (query, [r["chunk_id"] for r in results])
 
 
 def test_diversity_filter_still_applies() -> None:
