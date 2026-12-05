@@ -15,5 +15,5 @@ markdownify
 youtube-transcript-api
 yt-dlp
 google-api-python-client>=2.100.0
-google-genai
+google-genai==1.62.0  # pinned: 3.x changed embed_content list semantics; upgrade deliberately
 playwright

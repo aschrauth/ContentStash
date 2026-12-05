@@ -325,11 +325,14 @@ class GeminiService:
             return []
         
         try:
+            # One Content per text. A bare list of strings is ambiguous:
+            # google-genai 3.x treats it as the parts of a single input and
+            # returns ONE combined embedding instead of one per text.
             result = self._client.models.embed_content(
                 model=model,
-                contents=texts
+                contents=[types.Content(parts=[types.Part(text=text)]) for text in texts]
             )
-            
+
             # Extract embeddings from response object
             # Response structure: EmbedContentResponse.embeddings[].values
             if not result or not hasattr(result, 'embeddings') or not result.embeddings:

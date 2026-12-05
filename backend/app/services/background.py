@@ -695,6 +695,9 @@ async def process_item_background(item_id: str, user_id: str, skip_extraction: b
                 logger.info(f"Auto-categorization skipped or failed for item {item_id}")
         
         # Step 4: Chunk and embed archived_text (if available and Gemini is configured)
+        # embedding_error is stored on the item so a save that isn't searchable
+        # in chat is visible (and can be found and re-embedded), not just logged.
+        embedding_error = None
         if archived_text and gemini_service.is_available():
             try:
                 logger.info(f"Starting chunking and embedding for item {item_id}")
@@ -711,11 +714,13 @@ async def process_item_background(item_id: str, user_id: str, skip_extraction: b
             except GeminiServiceError as e:
                 # Don't fail the entire processing. The item is still saved with
                 # metadata and categorization, just without vector search.
+                embedding_error = f"{type(e).__name__}: {str(e)[:300]}"
                 logger.warning(
                     f"Gemini error during embedding for item {item_id}; "
                     f"item will not be searchable in chat. Error: {str(e)}"
                 )
             except Exception as e:
+                embedding_error = f"{type(e).__name__}: {str(e)[:300]}"
                 logger.error(
                     f"Unexpected error during chunking/embedding for item {item_id}: {str(e)}",
                     exc_info=True
@@ -760,7 +765,8 @@ async def process_item_background(item_id: str, user_id: str, skip_extraction: b
             "suggested_tags": ai_suggestions.get("tags"),
             "suggested_topic": ai_suggestions.get("topic"),
             "ai_summary": None,  # Reset so stale summary is cleared on reprocessing
-            "extraction_type": actual_extraction_method  # Update with actual method used
+            "extraction_type": actual_extraction_method,  # Update with actual method used
+            "embedding_error": embedding_error,
         }
         
         # Log if extraction method changed due to cascade

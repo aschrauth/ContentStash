@@ -287,6 +287,36 @@ def test_primary_is_retried_after_cooldown() -> None:
     _with_fake_client({"primary": TimeoutError("read timeout"), "backup": "ok"}, run)
 
 
+def test_embed_batch_sends_one_content_per_text() -> None:
+    # google-genai 3.x merges a bare list of strings into ONE embedding, which
+    # silently broke chunk storage for new saves. Each text must be its own Content.
+    from google.genai import types
+
+    class FakeEmbedModels:
+        def __init__(self):
+            self.contents = None
+
+        def embed_content(self, model, contents):
+            self.contents = contents
+            values = [type("E", (), {"values": [float(i)]})() for i in range(len(contents))]
+            return type("R", (), {"embeddings": values})()
+
+    fake = FakeEmbedModels()
+    original_client = gemini_service._client
+    original_configured = getattr(gemini_service, "_is_configured", False)
+    gemini_service._client = type("Client", (), {"models": fake})()
+    gemini_service._is_configured = True
+    try:
+        result = gemini_service.embed_batch(["first chunk", "second chunk", "third chunk"])
+    finally:
+        gemini_service._client = original_client
+        gemini_service._is_configured = original_configured
+
+    assert result == [[0.0], [1.0], [2.0]]
+    assert all(isinstance(c, types.Content) and len(c.parts) == 1 for c in fake.contents)
+    assert [c.parts[0].text for c in fake.contents] == ["first chunk", "second chunk", "third chunk"]
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     for test in tests:
